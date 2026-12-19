@@ -11,6 +11,7 @@ struct DiskBlocker: Identifiable, Equatable {
     let icon: NSImage?
     let isGUIApp: Bool
     let isColimaGroup: Bool
+    let launchAgentPlistPath: String?
     let openPaths: [String]
     let hint: String?
     let children: [DiskBlocker]
@@ -23,6 +24,7 @@ struct DiskBlocker: Identifiable, Equatable {
         lhs.appPID == rhs.appPID &&
         lhs.isGUIApp == rhs.isGUIApp &&
         lhs.isColimaGroup == rhs.isColimaGroup &&
+        lhs.launchAgentPlistPath == rhs.launchAgentPlistPath &&
         lhs.openPaths == rhs.openPaths &&
         lhs.hint == rhs.hint &&
         lhs.children == rhs.children
@@ -83,6 +85,10 @@ enum LockInspector {
 
     @MainActor
     static func terminateBlocker(_ blocker: DiskBlocker) -> Bool {
+        if let plistPath = blocker.launchAgentPlistPath {
+            return bootoutLaunchAgent(plistPath: plistPath)
+        }
+
         if let appPID = blocker.appPID,
            let app = NSRunningApplication(processIdentifier: appPID) {
             if app.terminate() {
@@ -100,6 +106,19 @@ enum LockInspector {
             }
         }
         return sentAny
+    }
+
+    private static func bootoutLaunchAgent(plistPath: String) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = ["bootout", "gui/\(getuid())", plistPath]
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     static func isColimaRelated(_ blocker: DiskBlocker) -> Bool {
@@ -304,18 +323,26 @@ enum LockInspector {
             }
         }
 
+        let launchAgents = loadUserLaunchAgents()
+
         let rawBlockers = buckets.map { key, bucket in
-            DiskBlocker(
+            let matchedAgent = matchLaunchAgent(
+                for: bucket.paths,
+                isGUIApp: bucket.isGUIApp,
+                agents: launchAgents
+            )
+            return DiskBlocker(
                 id: key,
-                displayName: bucket.displayName,
+                displayName: matchedAgent?.label ?? bucket.displayName,
                 processPID: bucket.processPID,
                 allPIDs: bucket.allPIDs,
                 appPID: bucket.appPID,
                 icon: bucket.icon,
                 isGUIApp: bucket.isGUIApp,
                 isColimaGroup: false,
+                launchAgentPlistPath: matchedAgent?.plistPath,
                 openPaths: bucket.paths,
-                hint: bucket.hint,
+                hint: matchedAgent != nil ? "LaunchAgent (volta no boot)" : bucket.hint,
                 children: []
             )
         }
@@ -338,6 +365,7 @@ enum LockInspector {
                 icon: nil,
                 isGUIApp: false,
                 isColimaGroup: true,
+                launchAgentPlistPath: nil,
                 openPaths: allColimaPaths,
                 hint: "\(colimaChildren.count) \(colimaChildren.count == 1 ? "processo" : "processos") da VM",
                 children: colimaChildren
@@ -353,6 +381,61 @@ enum LockInspector {
                 return lhs.isColimaGroup && !rhs.isColimaGroup
             }
             return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    private struct UserLaunchAgent {
+        let label: String
+        let plistPath: String
+        let resolvedPaths: [String]
+    }
+
+    private static func loadUserLaunchAgents() -> [UserLaunchAgent] {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents")
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil
+        ) else {
+            return []
+        }
+
+        return files
+            .filter { $0.pathExtension == "plist" }
+            .compactMap { url -> UserLaunchAgent? in
+                guard let data = try? Data(contentsOf: url),
+                      let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                      let label = dict["Label"] as? String else {
+                    return nil
+                }
+
+                var rawPaths: [String] = []
+                if let wd = dict["WorkingDirectory"] as? String {
+                    rawPaths.append(wd)
+                }
+                if let args = dict["ProgramArguments"] as? [String] {
+                    rawPaths.append(contentsOf: args.filter { $0.hasPrefix("/") })
+                }
+
+                let resolved = rawPaths.map {
+                    URL(fileURLWithPath: $0).resolvingSymlinksInPath().path
+                }
+                return UserLaunchAgent(label: label, plistPath: url.path, resolvedPaths: resolved)
+            }
+    }
+
+    private static func matchLaunchAgent(
+        for openPaths: [String],
+        isGUIApp: Bool,
+        agents: [UserLaunchAgent]
+    ) -> UserLaunchAgent? {
+        guard !isGUIApp, !openPaths.isEmpty else { return nil }
+        return agents.first { agent in
+            agent.resolvedPaths.contains { agentPath in
+                openPaths.contains { openPath in
+                    openPath == agentPath || openPath.hasPrefix(agentPath + "/")
+                }
+            }
         }
     }
 

@@ -204,7 +204,7 @@ final class DriveStore {
             items[index].state = .waitingForRelease
             items[index].blockers = blockers
             items[index].systemBlockedNote = blockers.isEmpty
-                ? "Ocupado por processo do sistema (ex: Spotlight ou Time Machine)."
+                ? rawMessage
                 : nil
             statusMessage = blockers.isEmpty
                 ? "\(driveName) ocupado pelo sistema. Tentando novamente..."
@@ -253,7 +253,7 @@ final class DriveStore {
                         dissentedOutput = newMessage
                         if let idx = items.firstIndex(where: { $0.id == driveID }) {
                             items[idx].state = .waitingForRelease
-                            items[idx].systemBlockedNote = "Ocupado por processo do sistema (ex: Spotlight ou Time Machine)."
+                            items[idx].systemBlockedNote = newMessage
                         }
                     } else {
                         await handleEjectResult(result, driveID: driveID, driveName: driveName, mountPoint: mountPoint)

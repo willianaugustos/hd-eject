@@ -262,7 +262,7 @@ private struct DriveCardView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
                         } else {
-                            Button("Finalizar") {
+                            Button(blocker.launchAgentPlistPath != nil ? "Parar serviço" : "Finalizar") {
                                 store.terminateBlocker(blocker, driveID: item.id)
                             }
                             .buttonStyle(.bordered)
