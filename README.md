@@ -12,6 +12,7 @@ Quando um disco está ocupado, o **HD Eject** identifica os apps e processos que
   - Mapeia sub-processos (ex.: `zsh` → **Terminal**, `Code Helper` → **Visual Studio Code**) para o app dono com ícone real.
   - **Alternar:** traz apps com janela para a frente para você salvar e fechar com segurança.
   - **Finalizar:** encerra extensões sem janela (ex.: `Intents`, `ServiceExtension`) e processos em segundo plano do seu usuário.
+  - **Parar serviço (`LaunchAgent`):** detecta serviços em `~/Library/LaunchAgents` e usa `launchctl bootout` para desligar graciosamente sem o `KeepAlive` reiniciar o processo (retornando no próximo boot/login).
 - **Integração com Colima / Lima:** agrupa `colima`, `limactl`, VM, `ssh` e `sftp-server` sob um único item **Colima** e oferece o botão **Parar Colima** (`colima stop` com detecção automática de `COLIMA_HOME`).
 - **Auto-ejeção:** monitora os bloqueios a cada 1 segundo e dispara `diskutil eject` automaticamente quando a lista zera.
 
@@ -20,15 +21,33 @@ Quando um disco está ocupado, o **HD Eject** identifica os apps e processos que
 - macOS 14 (Sonoma) ou superior
 - Swift 6 (Xcode ou Command Line Tools instalados)
 
-## Como compilar e executar
+## Instalação (com início automático no sistema)
+
+```bash
+chmod +x install.sh uninstall.sh
+./install.sh
+```
+
+O instalador:
+- Compila o app em release e instala em `/Applications/HDEject.app` (com assinatura local ad-hoc)
+- Configura o `LaunchAgent` em `~/Library/LaunchAgents/local.willian.HDEject.plist` para iniciar automaticamente ao fazer login
+- Verifica os utilitários necessários (`/usr/sbin/lsof`, `/usr/sbin/diskutil`, `/bin/launchctl`)
+
+> Na primeira ejeção, caso o macOS solicite acesso a **Volumes Removíveis**, clique em **Permitir**. O app não precisa de `sudo` nem de Acesso Total ao Disco para uso normal.
+
+Para desinstalar e remover o início automático:
+
+```bash
+./uninstall.sh
+```
+
+## Apenas compilar e testar localmente
 
 ```bash
 chmod +x build.sh
 ./build.sh
 open dist/HDEject.app
 ```
-
-Para instalar permanentemente, copie `dist/HDEject.app` para `/Applications`.
 
 ## Estrutura do projeto
 
@@ -38,5 +57,6 @@ Para instalar permanentemente, copie `dist/HDEject.app` para `/Applications`.
 - `Sources/HDEject/PopoverView.swift` — interface do popover na Barra de Menus
 - `Sources/HDEject/DriveStore.swift` — estado dos discos, polling e auto-ejeção
 - `Sources/HDEject/DiskService.swift` — listagem de volumes externos e `diskutil eject`
-- `Sources/HDEject/LockInspector.swift` — inspeção de processos via `lsof`, resolução de apps e controle do Colima
+- `Sources/HDEject/LockInspector.swift` — inspeção de processos via `lsof`, resolução de apps, LaunchAgents e controle do Colima
 - `build.sh` — script de build em release e empacotamento do `.app`
+- `install.sh` / `uninstall.sh` — instalador e desinstalador com LaunchAgent
