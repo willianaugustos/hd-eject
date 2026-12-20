@@ -11,6 +11,7 @@ struct DiskBlocker: Identifiable, Equatable {
     let icon: NSImage?
     let isGUIApp: Bool
     let isColimaGroup: Bool
+    let launchAgentLabel: String?
     let launchAgentPlistPath: String?
     let openPaths: [String]
     let hint: String?
@@ -24,6 +25,7 @@ struct DiskBlocker: Identifiable, Equatable {
         lhs.appPID == rhs.appPID &&
         lhs.isGUIApp == rhs.isGUIApp &&
         lhs.isColimaGroup == rhs.isColimaGroup &&
+        lhs.launchAgentLabel == rhs.launchAgentLabel &&
         lhs.launchAgentPlistPath == rhs.launchAgentPlistPath &&
         lhs.openPaths == rhs.openPaths &&
         lhs.hint == rhs.hint &&
@@ -40,14 +42,17 @@ enum LockInspector {
 
     @MainActor
     static func findBlockers(for mountPoint: String, dissentedOutput: String? = nil) async -> [DiskBlocker] {
-        var rawRecords = await runLsof(mountPoint: mountPoint)
+        async let rawRecordsTask = runLsof(mountPoint: mountPoint)
+        async let labelsTask = runningLaunchAgentLabelsByPID()
+        let (rawRecordsBase, labelsByPID) = await (rawRecordsTask, labelsTask)
+        var rawRecords = rawRecordsBase
         if let pid = parseDissentedPID(from: dissentedOutput),
            isProcessAlive(pid),
            !rawRecords.contains(where: { $0.pid == pid }) {
             let cmd = processName(for: pid) ?? "PID \(pid)"
             rawRecords.append(RawLsofRecord(pid: pid, command: cmd, paths: []))
         }
-        return groupRecords(rawRecords)
+        return groupRecords(rawRecords, launchAgentLabelsByPID: labelsByPID)
     }
 
     private static func parseDissentedPID(from output: String?) -> pid_t? {
@@ -84,9 +89,9 @@ enum LockInspector {
     }
 
     @MainActor
-    static func terminateBlocker(_ blocker: DiskBlocker) -> Bool {
+    static func terminateBlocker(_ blocker: DiskBlocker) async -> Bool {
         if let plistPath = blocker.launchAgentPlistPath {
-            return bootoutLaunchAgent(plistPath: plistPath)
+            return await stopLaunchAgent(label: blocker.launchAgentLabel, plistPath: plistPath)
         }
 
         if let appPID = blocker.appPID,
@@ -108,17 +113,84 @@ enum LockInspector {
         return sentAny
     }
 
-    private static func bootoutLaunchAgent(plistPath: String) -> Bool {
+    private static func runLaunchctl(_ arguments: [String]) -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["bootout", "gui/\(getuid())", plistPath]
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             process.waitUntilExit()
-            return process.terminationStatus == 0
+            return process.terminationStatus
         } catch {
-            return false
+            return -1
         }
+    }
+
+    static func stopLaunchAgent(label: String?, plistPath: String) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            let domain = "gui/\(getuid())"
+            if let label, !label.isEmpty {
+                let status = runLaunchctl(["bootout", "\(domain)/\(label)"])
+                if status == 0 || status == 3 {
+                    return true
+                }
+            }
+            let fallbackStatus = runLaunchctl(["bootout", domain, plistPath])
+            return fallbackStatus == 0 || fallbackStatus == 3
+        }.value
+    }
+
+    static func startLaunchAgent(label: String, plistPath: String) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            guard FileManager.default.fileExists(atPath: plistPath) else {
+                return false
+            }
+            let domain = "gui/\(getuid())"
+            if runLaunchctl(["print", "\(domain)/\(label)"]) == 0 {
+                return true
+            }
+            let status = runLaunchctl(["bootstrap", domain, plistPath])
+            return status == 0 || status == 37
+        }.value
+    }
+
+    private static func runningLaunchAgentLabelsByPID() async -> [pid_t: String] {
+        await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            process.arguments = ["list"]
+
+            let stdout = Pipe()
+            process.standardOutput = stdout
+            process.standardError = FileHandle.nullDevice
+
+            do {
+                try process.run()
+            } catch {
+                return [:]
+            }
+
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                  let output = String(data: data, encoding: .utf8) else {
+                return [:]
+            }
+
+            var result: [pid_t: String] = [:]
+            for line in output.split(separator: "\n", omittingEmptySubsequences: true) {
+                let parts = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+                guard parts.count >= 3,
+                      let pid = pid_t(parts[0]),
+                      pid > 0 else {
+                    continue
+                }
+                result[pid] = String(parts[2])
+            }
+            return result
+        }.value
     }
 
     static func isColimaRelated(_ blocker: DiskBlocker) -> Bool {
@@ -254,7 +326,10 @@ enum LockInspector {
     }
 
     @MainActor
-    private static func groupRecords(_ records: [RawLsofRecord]) -> [DiskBlocker] {
+    private static func groupRecords(
+        _ records: [RawLsofRecord],
+        launchAgentLabelsByPID: [pid_t: String]
+    ) -> [DiskBlocker] {
         struct Bucket {
             var displayName: String
             var processPID: pid_t
@@ -262,14 +337,62 @@ enum LockInspector {
             var appPID: pid_t?
             var icon: NSImage?
             var isGUIApp: Bool
+            var launchAgentLabel: String?
+            var launchAgentPlistPath: String?
             var paths: [String]
             var hint: String?
         }
 
+        let launchAgents = loadUserLaunchAgents()
+        let agentsByLabel = Dictionary(
+            launchAgents.map { ($0.label, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
         var buckets: [String: Bucket] = [:]
 
         for record in records {
-            if let owningApp = resolveOwningApp(for: record.pid) {
+            let owningApp = resolveOwningApp(for: record.pid)
+            let isGUI = owningApp?.activationPolicy == .regular
+            let matchedAgent: UserLaunchAgent? = {
+                if let byPID = matchLaunchAgentByPID(
+                    record.pid,
+                    labelsByPID: launchAgentLabelsByPID,
+                    agentsByLabel: agentsByLabel
+                ) {
+                    return byPID
+                }
+                if !isGUI {
+                    return matchLaunchAgent(for: record.paths, isGUIApp: false, agents: launchAgents)
+                }
+                return nil
+            }()
+
+            if let agent = matchedAgent {
+                let key = "launchagent-\(agent.label)"
+                if var existing = buckets[key] {
+                    if !existing.allPIDs.contains(record.pid) {
+                        existing.allPIDs.append(record.pid)
+                    }
+                    for path in record.paths where !existing.paths.contains(path) {
+                        existing.paths.append(path)
+                    }
+                    buckets[key] = existing
+                } else {
+                    buckets[key] = Bucket(
+                        displayName: agent.label,
+                        processPID: record.pid,
+                        allPIDs: [record.pid],
+                        appPID: nil,
+                        icon: nil,
+                        isGUIApp: false,
+                        launchAgentLabel: agent.label,
+                        launchAgentPlistPath: agent.plistPath,
+                        paths: record.paths,
+                        hint: "LaunchAgent (reinicia ao reconectar/boot)"
+                    )
+                }
+            } else if let owningApp {
                 let appPID = owningApp.processIdentifier
                 let key = "app-\(appPID)"
                 let name = owningApp.localizedName ?? record.command
@@ -291,6 +414,8 @@ enum LockInspector {
                         appPID: appPID,
                         icon: owningApp.icon,
                         isGUIApp: hasWindowedUI,
+                        launchAgentLabel: nil,
+                        launchAgentPlistPath: nil,
                         paths: record.paths,
                         hint: hasWindowedUI ? nil : "Extensão / processo em 2º plano"
                     )
@@ -316,6 +441,8 @@ enum LockInspector {
                         appPID: nil,
                         icon: nil,
                         isGUIApp: false,
+                        launchAgentLabel: nil,
+                        launchAgentPlistPath: nil,
                         paths: record.paths,
                         hint: hint
                     )
@@ -323,26 +450,20 @@ enum LockInspector {
             }
         }
 
-        let launchAgents = loadUserLaunchAgents()
-
         let rawBlockers = buckets.map { key, bucket in
-            let matchedAgent = matchLaunchAgent(
-                for: bucket.paths,
-                isGUIApp: bucket.isGUIApp,
-                agents: launchAgents
-            )
-            return DiskBlocker(
+            DiskBlocker(
                 id: key,
-                displayName: matchedAgent?.label ?? bucket.displayName,
+                displayName: bucket.displayName,
                 processPID: bucket.processPID,
                 allPIDs: bucket.allPIDs,
                 appPID: bucket.appPID,
                 icon: bucket.icon,
                 isGUIApp: bucket.isGUIApp,
                 isColimaGroup: false,
-                launchAgentPlistPath: matchedAgent?.plistPath,
+                launchAgentLabel: bucket.launchAgentLabel,
+                launchAgentPlistPath: bucket.launchAgentPlistPath,
                 openPaths: bucket.paths,
-                hint: matchedAgent != nil ? "LaunchAgent (volta no boot)" : bucket.hint,
+                hint: bucket.hint,
                 children: []
             )
         }
@@ -365,6 +486,7 @@ enum LockInspector {
                 icon: nil,
                 isGUIApp: false,
                 isColimaGroup: true,
+                launchAgentLabel: nil,
                 launchAgentPlistPath: nil,
                 openPaths: allColimaPaths,
                 hint: "\(colimaChildren.count) \(colimaChildren.count == 1 ? "processo" : "processos") da VM",
@@ -422,6 +544,26 @@ enum LockInspector {
                 }
                 return UserLaunchAgent(label: label, plistPath: url.path, resolvedPaths: resolved)
             }
+    }
+
+    private static func matchLaunchAgentByPID(
+        _ pid: pid_t,
+        labelsByPID: [pid_t: String],
+        agentsByLabel: [String: UserLaunchAgent]
+    ) -> UserLaunchAgent? {
+        var currentPID = pid
+        for _ in 0..<6 {
+            if currentPID <= 1 { break }
+            if let label = labelsByPID[currentPID],
+               let agent = agentsByLabel[label] {
+                return agent
+            }
+            guard let parent = parentPID(of: currentPID), parent != currentPID else {
+                break
+            }
+            currentPID = parent
+        }
+        return nil
     }
 
     private static func matchLaunchAgent(

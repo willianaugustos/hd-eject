@@ -40,7 +40,13 @@ final class DriveStore {
         }
     }
 
+    private struct StoppedLaunchAgent: Equatable, Sendable {
+        let label: String
+        let plistPath: String
+    }
+
     private var watchTasks: [String: Task<Void, Never>] = [:]
+    private var stoppedLaunchAgentsByDrive: [String: [StoppedLaunchAgent]] = [:]
     private var mountObserver: NSObjectProtocol?
     private var unmountObserver: NSObjectProtocol?
 
@@ -132,6 +138,10 @@ final class DriveStore {
         items[index].blockers = []
         items[index].systemBlockedNote = nil
         statusMessage = nil
+
+        if FileManager.default.fileExists(atPath: driveID) {
+            restoreStoppedLaunchAgents(for: driveID, reason: "cancelamento")
+        }
     }
 
     func focusBlocker(_ blocker: DiskBlocker) {
@@ -148,14 +158,50 @@ final class DriveStore {
     }
 
     func terminateBlocker(_ blocker: DiskBlocker, driveID: String) {
-        if LockInspector.terminateBlocker(blocker) {
-            statusMessage = "Finalizando \(blocker.displayName)..."
-            Task {
+        let displayName = blocker.displayName
+        let plistPath = blocker.launchAgentPlistPath
+        let label = blocker.launchAgentLabel ?? displayName
+        statusMessage = plistPath != nil
+            ? "Parando serviço \(displayName)..."
+            : "Finalizando \(displayName)..."
+
+        Task {
+            let ok = await LockInspector.terminateBlocker(blocker)
+            if ok {
+                if let plistPath {
+                    let entry = StoppedLaunchAgent(label: label, plistPath: plistPath)
+                    var list = stoppedLaunchAgentsByDrive[driveID] ?? []
+                    if !list.contains(entry) {
+                        list.append(entry)
+                        stoppedLaunchAgentsByDrive[driveID] = list
+                    }
+                }
                 try? await Task.sleep(for: .milliseconds(300))
                 refreshWaitingBlockers()
+            } else {
+                statusMessage = "Não foi possível finalizar \(displayName) (sem permissão ou já encerrado)."
             }
-        } else {
-            statusMessage = "Não foi possível finalizar \(blocker.displayName) (sem permissão ou já encerrado)."
+        }
+    }
+
+    private func restoreStoppedLaunchAgents(for driveID: String, reason: String) {
+        guard let agents = stoppedLaunchAgentsByDrive.removeValue(forKey: driveID),
+              !agents.isEmpty else {
+            return
+        }
+
+        Task {
+            var restored = 0
+            for agent in agents {
+                if await LockInspector.startLaunchAgent(label: agent.label, plistPath: agent.plistPath) {
+                    restored += 1
+                }
+            }
+            if restored > 0 {
+                statusMessage = restored == 1
+                    ? "Serviço \(agents[0].label) reiniciado após \(reason)."
+                    : "\(restored) serviços reiniciados após \(reason)."
+            }
         }
     }
 
@@ -275,7 +321,12 @@ final class DriveStore {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshDrives()
+                guard let self else { return }
+                self.refreshDrives()
+                for mountPoint in Array(self.stoppedLaunchAgentsByDrive.keys)
+                where FileManager.default.fileExists(atPath: mountPoint) {
+                    self.restoreStoppedLaunchAgents(for: mountPoint, reason: "reconexão do disco")
+                }
             }
         }
         unmountObserver = center.addObserver(
